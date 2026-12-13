@@ -1,6 +1,6 @@
 {
   "name": "dsh-cc-relay",
-  "version": "0.4.0",
+  "version": "0.6.1",
   "private": true,
   "type": "module",
   "description": "Automatically translate model response wrappers and Claude Code/Codex JSON into DSH stream blocks.",
@@ -14,16 +14,19 @@
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
-  "files": ["index.js", "client.js", "lib/normalize.js", "lib/structured.js", "lib/tagged-text.js", "lib/tools.js", "lib/stats.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md", "CHANGELOG.md", "LICENSE"],
-  "engines": { "node": ">=22.19" },
+  "files": ["index.js", "client.js", "lib/normalize.js", "lib/structured.js", "lib/tagged-text.js", "lib/tools.js", "lib/stats.js", "lib/messages.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md", "CHANGELOG.md", "LICENSE"],
+  "engines": { "node": "^24.22.3 || >=26.13.1", "dsh": "^0.3.0-rc.1" },
   "peerDependencies": {
-    "@deepseek-ai/schemastery": "3.18.5 || 3.19.0",
-    "@deepseek-ai/dsh-llm": "0.2.2-rc.1 || 0.2.2-rc.3 || 0.2.2-rc.5"
+    "@deepseek-ai/schemastery": "3.18.5 || 3.19.0 || ^3.20.0",
+    "@deepseek-ai/dsh-credentials": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-llm": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-llm-pi-ai": "^0.3.0-rc.1",
+    "@earendil-works/pi-ai": "~1.9.0"
   },
   "scripts": {
     "test": "node test/run-compatibility.cjs",
     "test:runtime": "node test/run-compatibility.cjs",
-    "check": "node --check index.js && node --check client.js && node --check lib/normalize.js && node --check lib/structured.js && node --check lib/tagged-text.js && node --check lib/tools.js && node --check lib/stats.js"
+    "check": "node --check index.js && node --check client.js && node --check lib/normalize.js && node --check lib/structured.js && node --check lib/tagged-text.js && node --check lib/tools.js && node --check lib/stats.js && node --check lib/messages.js"
   },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },

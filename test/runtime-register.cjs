@@ -38,7 +38,23 @@ registerHooks({
           const parent = context.parentURL?.startsWith('file:') ? fileURLToPath(context.parentURL) : path.join(anchor, 'package.json');
           const local = createRequire(parent);
           let filename;
-          try { filename = local.resolve(specifier); } catch { filename = anchorRequire.resolve(specifier); }
+          try { filename = local.resolve(specifier); } catch {
+            try { filename = anchorRequire.resolve(specifier); } catch (error) {
+              // createRequire cannot resolve pi-ai's import-only exports from ASAR.
+              const prefix = '@earendil-works/pi-ai/';
+              if (!specifier.startsWith(prefix) && specifier !== prefix.slice(0, -1)) throw error;
+              const pkg = path.join(anchor, '..', '..', '@earendil-works', 'pi-ai');
+              const manifest = JSON.parse(fs.readFileSync(path.join(pkg, 'package.json'), 'utf8'));
+              const subpath = specifier.startsWith(prefix) ? './' + specifier.slice(prefix.length) : '.';
+              let target = manifest.exports[subpath]?.import;
+              if (!target && /^\.\/(?:api|providers|utils)\/[a-z-]+(?:\.lazy)?$/.test(subpath)) {
+                const slash = subpath.lastIndexOf('/');
+                target = manifest.exports[subpath.slice(0, slash + 1) + '*']?.import?.replace('*', subpath.slice(slash + 1));
+              }
+              if (!target?.startsWith('./dist/')) throw error;
+              filename = path.join(pkg, target);
+            }
+          }
           return { url: filename.startsWith('node:') ? filename : pathToFileURL(filename).href, shortCircuit: true };
         } finally { resolving = false; }
       }

@@ -3,14 +3,16 @@ import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import { LlmRuntime, LlmAdapter, BlockAssembler } from '@deepseek-ai/dsh-llm'
 import { HostConnectionService } from '@deepseek-ai/dsh-client-connection'
+import { Config as PiAiConfig, PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import { pathToFileURL } from 'node:url'
 import { resolve } from 'node:path'
 const pluginRoot = process.env.CC_TEST_PLUGIN_ROOT
   ? pathToFileURL(resolve(process.env.CC_TEST_PLUGIN_ROOT) + '/')
   : new URL('../', import.meta.url)
-const { Config, apply } = await import(new URL('index.js', pluginRoot))
+const { Config, apply, installResponseCompat } = await import(new URL('index.js', pluginRoot))
 const { normalizeStream } = await import(new URL('lib/normalize.js', pluginRoot))
 const { STATS_ROUTE } = await import(new URL('lib/stats.js', pluginRoot))
+const { MESSAGES_ROUTE, createMessagesTransport, createRouteManager, messagesEndpoint } = await import(new URL('lib/messages.js', pluginRoot))
 
 const finish = (kind = 'stop', extra = {}) => ({ type: 'finish', reason: { kind }, ...extra })
 function textChunks(text, { split = false, terminal = finish() } = {}) {
@@ -39,6 +41,8 @@ const toolEnvelope = (name = tool.name, args = { path: 'README.md' }) => JSON.st
 // These checks exercise the installed BlockAssembler, not a duplicate assembler.
 test('volatile config defaults and range validation work in the selected Schemastery', () => {
   const config = Config({})
+  assert.equal(config.reasoningTags.get(), true)
+  assert.equal(config.structuredJson.get(), true)
   assert.equal(config.allowJsonToolCalls.get(), false)
   assert.equal(config.maxStructuredChars.get(), 2097152)
   assert.throws(() => Config({ maxStructuredChars: 100 }))
@@ -164,6 +168,52 @@ const recorded = (chunks, counts, config = {}) => collect(normalizeStream(stream
   ...config, onReasoningConversion: origin => counts.push(origin),
 }))
 
+const chatDelta = (delta, finish_reason = null, id = 'chat-a') => ({
+  object: 'chat.completion.chunk', id, choices: [{ index: 0, delta, finish_reason }],
+})
+
+test('SSE comments, metadata and split Chat deltas form one block per continuous segment', async () => {
+  const frames = sse(chatDelta({ reasoning_content: 'first ' }), chatDelta({ reasoning_content: 'second' }),
+    chatDelta({ content: 'a' }), chatDelta({ content: 'b' }, 'stop'),
+    { object: 'chat.completion.chunk', id: 'chat-a', choices: [], usage: { total_tokens: 99 } })
+  for (const [lead, eol] of [[': heartbeat', '\r\n'], ['id: 42', '\r'], ['retry: 1000', '\n']]) {
+    const raw = (`\uFEFF${lead}\n\n${frames}data: [DONE]\n\n`).replaceAll('\n', eol)
+    const counts = []
+    const result = assembled(await recorded(textChunks(raw, { split: true }), counts))
+    assert.deepEqual(result.blocks(), [{ type: 'reasoning', text: 'first second' }, { type: 'text', text: 'ab' }])
+    assert.deepEqual(counts, ['openaiChat'])
+    assert.equal(result.finish.kind, 'stop')
+  }
+})
+
+test('ambiguous or already terminated streams stay literal even in JSON tool mode', async () => {
+  const start = chatDelta({ content: 'a' })
+  const end = chatDelta({ content: 'b' }, 'stop')
+  const afterStop = sse({ type: 'message_start' }, { type: 'message_stop' },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'late' } },
+    { type: 'content_block_stop', index: 0 }, { type: 'message_delta', delta: { stop_reason: 'end_turn' } })
+  for (const raw of [sse(start, chatDelta({ content: 'b' }, 'stop', 'chat-b')), sse(end, start),
+    `data: [DONE]\n\n${sse(JSON.parse(toolEnvelope()))}`, `${toolEnvelope()}\n${toolEnvelope()}`, afterStop]) {
+    const result = await convert(raw, { allowJsonToolCalls: true }, { tools: [tool] })
+    assert.deepEqual(result.blocks(), [{ type: 'text', text: raw }])
+  }
+})
+
+test('prefix probing works across native text blocks including end-only snapshots', async () => {
+  const frames = sse(chatDelta({ content: 'ok' }, 'stop'))
+  const chunks = ['  d', 'at', frames.slice(3)].map((text, index) => ({ type: 'block-end', index, block: { type: 'text', text } }))
+  const result = assembled(await collect(normalizeStream(stream([...chunks, finish()]))))
+  assert.deepEqual(result.blocks(), [{ type: 'text', text: 'ok' }])
+})
+
+test('ordinary Markdown and tag examples after prose are emitted without waiting for a closing fence', async () => {
+  const text = 'answer ' + '`'.repeat(3000) + '<think>example</think>```'
+  const iterator = normalizeStream(stream(textChunks(text)))
+  assert.equal((await iterator.next()).value.type, 'block-start')
+  assert.equal((await iterator.next()).value.text, text)
+  await iterator.return()
+})
+
 test('each supported tag counts once per emitted block rather than once per delta', async () => {
   const counts = []
   for (const tag of ['THINKING', 'think', 'analysis', 'reasoning']) {
@@ -284,6 +334,25 @@ test('real runtime uses volatile config when permitting JSON tools', async () =>
   })
 })
 
+test('Host switches are independent and disabling JSON prevents text tool activation', async () => {
+  const tagged = '<think>literal</think>answer'
+  const json = sse(chatDelta({ content: 'decoded' }, 'stop'))
+  for (const [config, raw, expected] of [
+    [{ reasoningTags: false }, tagged, [{ type: 'text', text: tagged }]],
+    [{ reasoningTags: false }, json, [{ type: 'text', text: 'decoded' }]],
+    [{ structuredJson: false }, tagged, [{ type: 'reasoning', text: 'literal' }, { type: 'text', text: 'answer' }]],
+    [{ structuredJson: false, allowJsonToolCalls: true }, toolEnvelope(), [{ type: 'text', text: toolEnvelope() }]],
+  ]) {
+    const adapter = new LocalAdapter(textChunks(raw, { split: true }))
+    await withRuntime(config, adapter, async llm => {
+      const call = await llm.prepareCall({ provider: 'compat-test', model: 'local' })
+      const result = assembled(await collect(call.stream({ ...call.config, messages: [], tools: [tool] })))
+      assert.deepEqual(result.blocks(), expected)
+      assert.equal(adapter.calls, 1)
+    })
+  }
+})
+
 test('owner-only statistics endpoint reports live conversion totals and unloads cleanly', async () => {
   const ctx = new Context()
   try {
@@ -311,6 +380,201 @@ test('owner-only statistics endpoint reports live conversion totals and unloads 
     assert.equal((await (await read()).json()).total, 1)
     await row.dispose()
     assert.equal((await read()).status, 404)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('Messages base URL retains the existing origin and prefix and rejects unsafe URLs', () => {
+  for (const suffix of ['', '/', '/v1', '/v1/chat/completions', '/v1/responses/']) {
+    assert.deepEqual(messagesEndpoint(`https://gateway.example/proxy${suffix}`), {
+      baseURL: 'https://gateway.example/proxy', path: '/proxy/v1/messages', origin: 'https://gateway.example',
+    })
+  }
+  for (const url of ['http://gateway.example/v1', 'https://u:p@gateway.example/v1', 'https://gateway.example/v1?key=x',
+    'https://gateway.example/v1#fragment', 'file:///tmp/test', 'https://gateway.example/%2fother']) {
+    assert.equal(messagesEndpoint(url), undefined)
+  }
+})
+
+test('Messages preserves the configured image byte and dimension limits in the real adapter', async t => {
+  const ctx = new Context()
+  try {
+    new LlmRuntime(ctx)
+    const raw = PiAiConfig({ providers: { gateway: {
+      api: 'openai-completions', baseURL: 'https://gateway.example/v1', apiKeyEnv: 'FIXTURE_KEY',
+      requestImageMaxBytes: 12345, requestImageMaxDimension: 720, requestImageBudgetCount: 3,
+      models: [{ id: 'photo', input: ['text', 'image'] }],
+    } } }).providers.get().gateway
+    const original = PiAiAdapter.prototype.prepareCall
+    let target
+    t.mock.method(PiAiAdapter.prototype, 'prepareCall', function (provider, model, signal) {
+      target = this.imageRequestTarget(provider, model, { mimeType: 'image/png', width: 1280, height: 960, bytes: 250000 })
+      return original.call(this, provider, model, signal)
+    })
+    // No credentials: calculate the target during preparation, then stop before dispatch.
+    const transport = createMessagesTransport(ctx, {
+      readProfiles: () => new Map([['gateway', raw]]), fetchRequest: () => assert.fail('unexpected network request'),
+    })
+    const result = assembled(await collect(transport.stream({ provider: 'gateway', model: 'photo', messages: [] })))
+    assert.equal(result.finish.failure.code, 'MISSING_CREDENTIAL')
+    assert.equal(target.maxImageBytes, 12345)
+    assert.equal(target.imageTargetBytes, 12345)
+    assert.deepEqual([target.width, target.height], [720, 540])
+    assert.equal(raw.requestImageMaxBytes, 12345)
+    assert.equal(Object.hasOwn(raw, 'maxImageBytes'), false)
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('native Messages SDK uses the selected gateway only for the exact configured pair', async () => {
+  const ctx = new Context()
+  try {
+    const llm = new LlmRuntime(ctx)
+    const direct = new LocalAdapter(textChunks('original adapter'))
+    direct.listModels = async provider => ['selected', 'sibling'].map(id => ({ provider, id, name: id }))
+    llm.registerAdapter(['gateway', 'other'], direct)
+    llm.registerConfigurableProviders([{
+      provider: 'gateway', displayName: 'Test gateway', declared: true,
+      settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'gateway'],
+    }])
+    const credentialReads = []
+    let fixtureKey = '  fixture-key-not-a-secret  '
+    ctx.provide('credentials', { async resolve(ref) { credentialReads.push(ref); return { value: fixtureKey } } })
+    const requests = []
+    const profile = { api: 'openai-completions', baseURL: 'https://gateway.example/prefix/v1', apiKeyEnv: 'TEST_KEY',
+      models: [{ id: 'selected', maxTokens: 4096, reasoningEfforts: { high: 'high' } }, { id: 'sibling' }],
+      defaultContextWindow: 64000, defaultMaxTokens: 4096, streamIdleTimeoutMs: 1000, headers: { 'x-gateway-fixture': 'test' },
+    }
+    const providerRow = await ctx.plugin({ Config: PiAiConfig, apply() {} }, { providers: { gateway: profile } }).await()
+    ctx.provide('configEditor', { entries: () => [{ options: { name: '@deepseek-ai/dsh-llm-pi-ai', id: 'llm-pi-ai' }, fiber: providerRow }] })
+    const dependencies = {
+      async fetchRequest(request) {
+        const payload = await request.json()
+        requests.push({ url: request.url, method: request.method, redirect: request.redirect, headers: request.headers, payload })
+        const events = [
+          { type: 'message_start', message: { id: 'fixture', type: 'message', role: 'assistant', model: payload.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 5, output_tokens: 0 } } },
+          { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'messages adapter' } },
+          { type: 'content_block_stop', index: 0 },
+          { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 2 } },
+          { type: 'message_stop' },
+        ]
+        return new Response(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''), {
+          headers: { 'content-type': 'text/event-stream' },
+        })
+      },
+    }
+    let routes = [{ provider: 'gateway', model: 'selected' }]
+    const config = Config({})
+    const row = ctx.plugin({ inject: ['llm'], apply: child => installResponseCompat(child,
+      { ...config, messagesRoutes: { get: () => routes } }, createMessagesTransport(child, dependencies)) })
+    await row.await()
+    const messages = [{ role: 'user', content: [{ type: 'text', text: 'user fixture' }] }]
+    async function ask(provider, model, signal) {
+      const call = await llm.prepareCall({ provider, model, maxTokens: 4096 }, signal)
+      return assembled(await collect(call.stream({ ...call.config, messages, system: 'system fixture', signal })))
+    }
+    const selected = await ask('gateway', 'selected')
+    assert.equal(selected.finish.kind, 'stop', JSON.stringify(selected.finish))
+    assert.deepEqual(selected.blocks(), [{ type: 'text', text: 'messages adapter' }])
+    assert.equal(selected.usage.outputTokens, 2)
+    assert.deepEqual(credentialReads, ['TEST_KEY'])
+    assert.equal(requests.length, 1)
+    const [{ url, method, redirect, headers, payload }] = requests
+    assert.equal(url, 'https://gateway.example/prefix/v1/messages?beta=true')
+    assert.equal(method, 'POST')
+    assert.equal(redirect, 'error')
+    assert.equal(headers.get('x-api-key'), 'fixture-key-not-a-secret')
+    assert.equal(headers.get('x-gateway-fixture'), 'test')
+    assert.equal(payload.model, 'selected')
+    assert.equal(payload.max_tokens, 4096)
+    assert.equal(payload.stream, true)
+    assert.equal(payload.messages[0].content[0].text, 'user fixture')
+    assert.equal(payload.system[0].text, 'system fixture')
+    for (const pair of [['gateway', 'sibling'], ['other', 'selected']]) {
+      assert.equal((await ask(...pair)).blocks()[0].text, 'original adapter')
+    }
+    routes = []
+    assert.equal((await ask('gateway', 'selected')).blocks()[0].text, 'original adapter')
+    assert.equal(direct.calls, 3)
+    assert.equal(requests.length, 1)
+    routes = ['selected', 'sibling'].map(model => ({ provider: 'gateway', model }))
+    const parallel = await Promise.all(routes.map(({ provider, model }) => ask(provider, model)))
+    assert.deepEqual(parallel.map(result => result.finish.kind), ['stop', 'stop'])
+    assert.deepEqual(requests.slice(1).map(request => request.payload.model).sort(), ['selected', 'sibling'])
+    for (const [key, code] of [[undefined, 'MISSING_CREDENTIAL'], ['   ', 'INVALID_CREDENTIAL'], ['fixture\ninvalid', 'INVALID_CREDENTIAL']]) {
+      fixtureKey = key
+      const rejected = await ask('gateway', 'selected')
+      assert.equal(rejected.finish.kind, 'error')
+      assert.equal(rejected.finish.failure.code, code)
+      assert.doesNotMatch(JSON.stringify(rejected.finish), /fixture/)
+    }
+    assert.equal(requests.length, 3)
+    assert.deepEqual(llm.listProviders().map(provider => provider.id), ['gateway', 'other'])
+    await row.dispose()
+  } finally { await ctx.fiber.dispose() }
+})
+
+test('Messages route manager validates and saves exact pairs without duplicating them', async () => {
+  let routes = [], writable = true
+  const transport = {
+    catalog: async () => ({ models: [{ provider: 'a', providerName: 'A', model: 'same', modelName: 'Same' }], catalogPartial: false }),
+    eligible: async (provider, model) => provider === 'a' && model === 'same',
+  }
+  const manager = createRouteManager({ readRoutes: () => routes, isWritable: () => writable,
+    save: async change => { routes = change(routes) }, transport })
+  assert.equal((await manager.catalog()).models.length, 1)
+  assert.deepEqual(await manager.change({ action: 'add', provider: 'b', model: 'same' }), { ok: false, code: 'MODEL_NOT_ELIGIBLE' })
+  assert.deepEqual(await manager.change({ action: 'add', provider: '', model: 'same' }), { ok: false, code: 'INVALID_REQUEST' })
+  const selected = { provider: 'a', model: 'same' }
+  for (let i = 0; i < 2; ++i) assert.deepEqual((await manager.change({ action: 'add', ...selected })).routes, [selected])
+  assert.deepEqual((await manager.change({ action: 'remove', ...selected })).routes, [])
+  writable = false
+  assert.deepEqual(await manager.change({ action: 'add', ...selected }), { ok: false, code: 'UNAVAILABLE' })
+})
+
+test('overlapping route edits keep arrival order and recover from a failed save', async () => {
+  let routes = [], fail = false
+  const pair = { provider: 'gateway', model: 'test' }
+  const manager = createRouteManager({ readRoutes: () => routes, isWritable: () => true,
+    transport: { async eligible() { await Promise.resolve(); return true } },
+    save: async change => {
+      if (fail) { fail = false; throw Error('fixture') }
+      const updated = change(routes)
+      await Promise.resolve()
+      routes = updated
+    },
+  })
+  const edit = action => manager.change({ action, ...pair })
+  const [added, removed] = await Promise.all([edit('add'), edit('remove')])
+  assert.deepEqual(added.routes, [pair])
+  assert.deepEqual(removed.routes, [])
+  assert.deepEqual(routes, [])
+  fail = true
+  const [failed, retry] = await Promise.all([edit('add'), edit('add')])
+  assert.equal(failed.code, 'SAVE_FAILED')
+  assert.deepEqual(retry.routes, [pair])
+})
+
+test('Messages settings endpoint is owner-only and has no credential fields', async () => {
+  const ctx = new Context()
+  try {
+    const connection = new HostConnectionService(ctx, [], {})
+    const handler = connection.createSharedFetchHandler('/api')
+    new LlmRuntime(ctx)
+    const row = ctx.plugin({ apply, inject: ['llm'] }, Config({}))
+    await row.await()
+    const url = `http://127.0.0.1${MESSAGES_ROUTE}`
+    const get = () => new Request(`${url}?catalog=1`)
+    const post = () => new Request(url, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'add', provider: 'a', model: 'b' }) })
+    const other = { principal: { kind: 'not-owner' } }
+    assert.equal((await handler.fetch(get(), other)).status, 403)
+    assert.equal((await handler.fetch(post(), other)).status, 403)
+    assert.deepEqual(await (await handler.fetch(get(), connection.browserPeer)).json(), {
+      ok: true, routes: [], writable: false, models: [], catalogPartial: false,
+    })
+    assert.deepEqual(await (await handler.fetch(post(), connection.browserPeer)).json(), { ok: false, code: 'UNAVAILABLE' })
+    await row.dispose()
+    assert.equal((await handler.fetch(get(), connection.browserPeer)).status, 404)
   } finally { await ctx.fiber.dispose() }
 })
 
